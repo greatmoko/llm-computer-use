@@ -8,7 +8,7 @@ import ctypes
 import sys
 from ctypes import wintypes
 
-from computer_use_batch import BatchRunner, validate_batch
+from computer_use_batch import BatchRunner, batch_options, validate_batch
 from computer_use_guard_process import GuardProcess
 from computer_use_windows import WindowsDesktopDriver
 
@@ -72,17 +72,23 @@ class DesktopSession:
             self.desktop_lock = self.lock_factory()
             self.guard = self.guard_factory(self._guard_event)
             await self.guard.start()
+            self.runner.driver.pointer_callback = getattr(self.guard, "show_pointer", None)
             if self.stopping:
                 raise RuntimeError("电脑操作已停止")
             initial = await asyncio.to_thread(self.runner.run, [
-                {"action": "key", "keys": ["WIN", "D"]},
-                {"action": "wait", "milliseconds": 500},
-                {"action": "screenshot", "monitor": 1, "grid": grid, "grayscale": grayscale},
+                {"action": "screenshot", "monitor": 1, "grid": grid, "grayscale": grayscale}
+                if grid or grayscale else {"action": "inspect"}
             ])
             if initial["status"] != "completed":
-                raise RuntimeError(initial.get("error") or "无法显示桌面或截图")
+                raise RuntimeError(initial.get("error") or "无法读取当前窗口")
+            observation = initial["results"][0]["result"]
+            if observation.get("available") is False:
+                fallback = await asyncio.to_thread(self.runner.run, [{"action": "screenshot", "scope": "window"}])
+                if fallback["status"] != "completed":
+                    raise RuntimeError(fallback.get("error") or "无法截取当前窗口")
+                observation = {**fallback["results"][0]["result"], "uiaError": observation.get("error", "无可用节点")}
             self.timer = asyncio.create_task(self._deadline())
-            return initial["results"][-1]["result"]
+            return observation
         except BaseException:
             self.startup_done.set()
             await self.close("startup_failed")
@@ -93,8 +99,14 @@ class DesktopSession:
     async def actions(self, actions):
         if not self.started or self.stopping or not self.startup_done.is_set():
             raise RuntimeError("电脑操作会话不可用")
+        # Admission and task registration run on the event loop without an intervening await.
+        if self.inflight:
+            return {"status": "busy", "code": "BATCH_BUSY", "error": "已有批次正在执行",
+                    "results": [], "nextIndex": 0, "perAction": [],
+                    "dispatchStatus": "not_sent", "retry": "retry"}
+        options = batch_options(actions if isinstance(actions, dict) else {})
         if isinstance(actions, dict):
-            if (set(actions) - {"actions", "captureAfter", "captureAfterGrid", "captureAfterGrayscale"}
+            if (set(actions) - {"actions", "captureAfter", "captureAfterGrid", "captureAfterGrayscale", "watch", "asserts", "diffShot", "trust"}
                     or type(actions.get("captureAfter", False)) is not bool
                     or type(actions.get("captureAfterGrid", False)) is not bool
                     or type(actions.get("captureAfterGrayscale", False)) is not bool
@@ -115,8 +127,9 @@ class DesktopSession:
         if self.action_count + len(actions) > 1000:
             raise ValueError("电脑操作已达到步骤上限")
         self.action_count += len(actions)
-        task = asyncio.create_task(asyncio.to_thread(self.runner.run, actions))
+        task = asyncio.create_task(asyncio.to_thread(self.runner.run, actions, options))
         self.inflight.add(task)
+        task.add_done_callback(self.inflight.discard)
         try:
             result = await asyncio.shield(task)
             self.steps += len(result["results"])
@@ -124,8 +137,12 @@ class DesktopSession:
             return result
         except Exception as error:
             self.error = f"电脑操作执行器异常：{error}"
-            await self.close("executor_error")
-            raise
+            try:
+                await self.close("executor_error")
+            except Exception as cleanup_error:
+                self.error += f"；会话清理失败：{cleanup_error}"
+            return {"status": "failed", "code": "BATCH_EXECUTOR_FAILED", "error": self.error[:1000],
+                    "dispatchStatus": "possibly_sent", "retry": "reobserve"}
         finally:
             if task.done():
                 self.inflight.discard(task)
@@ -149,6 +166,9 @@ class DesktopSession:
                 for result in results:
                     if isinstance(result, BaseException):
                         self.error = self.error or f"电脑操作清理失败：{result}"
+            close_driver = getattr(self.runner.driver, "close", None)
+            if close_driver is not None:
+                await asyncio.to_thread(close_driver)
             if self.guard:
                 try:
                     await self.guard.close()

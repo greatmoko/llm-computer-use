@@ -9,8 +9,10 @@ from winjob import ProcessJob
 
 
 class GuardProcess:
-    def __init__(self, on_stop):
+    def __init__(self, on_stop, *, pointer=True, overlay_name=None):
         self.on_stop = on_stop
+        self.pointer = pointer
+        self.overlay_name = overlay_name
         self.job = None
         self.monitor = None
         self.stderr_task = None
@@ -24,6 +26,10 @@ class GuardProcess:
             raise RuntimeError("当前运行环境不支持屏幕提示")
         path = Path(__file__).with_name("computer_use_guard.py")
         command = [sys.executable, "--computer-use-guard"] if getattr(sys, "frozen", False) else [sys.executable, "-u", str(path)]
+        if not self.pointer:
+            command.append("--no-pointer")
+        if self.overlay_name is not None:
+            command.extend(("--overlay-name", self.overlay_name))
         spawning = asyncio.create_task(asyncio.to_thread(
             ProcessJob, command, str(path.parent), os.environ.copy(),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -47,6 +53,13 @@ class GuardProcess:
         except BaseException:
             await self.close()
             raise
+
+    def show_pointer(self, position):
+        if self.job is None or self.closing:
+            raise OSError("屏幕提示已关闭")
+        packet = b"hide\n" if position is None else f"{position[0]} {position[1]}\n".encode("ascii")
+        self.job.proc.stdin.write(packet)
+        self.job.proc.stdin.flush()
 
     async def _read_stderr(self, stream):
         while chunk := await asyncio.to_thread(stream.read, 4096):
